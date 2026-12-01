@@ -1,0 +1,183 @@
+# vLLM (TorchTPU) server for Qwen3-32B on Trillium (v6e 2x2, TP=4).
+#
+# Storage: weights are read from a Cloud Storage bucket mounted with the Cloud
+# Storage FUSE CSI driver (gcs-qwen3-pvc, from gcs_pv.yaml). The bucket has a
+# Rapid Cache in the TPU nodes' zone, so weight reads are served from the
+# zonal SSD cache after the first read (or immediately, with ingest-on-write).
+#
+#   * The XLA compile cache is written to the bucket, so it is shared by all
+#     replicas and survives pod restarts.
+#   * The torch.compile cache stays on local scratch, because it relies on file
+#     operations that Cloud Storage FUSE doesn't fully support.
+#   * The volume is ReadWriteMany, so `replicas` can be scaled beyond 1.
+#   * HF_HUB_OFFLINE=1: the server never contacts Hugging Face at runtime.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen3-32b
+  namespace: vllm-qwen3-32b
+spec:
+  # Start with 1 replica so the first pod populates the shared XLA cache,
+  # then scale up (see README).
+  replicas: 1
+  # TPU node pools are fixed-size: a RollingUpdate needs a spare 4-chip node to
+  # surge onto, so use Recreate to avoid rollout deadlocks.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vllm-qwen3-32b
+  template:
+    metadata:
+      labels:
+        app: vllm-qwen3-32b
+      annotations:
+        # Inject the Cloud Storage FUSE sidecar and remove its resource limits
+        # so it doesn't throttle model loading.
+        gke-gcsfuse/volumes: "true"
+        gke-gcsfuse/cpu-limit: "0"
+        gke-gcsfuse/memory-limit: "0"
+        gke-gcsfuse/ephemeral-storage-limit: "0"
+    spec:
+      serviceAccountName: vllm-sa
+      terminationGracePeriodSeconds: 75
+      nodeSelector:
+        cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+        cloud.google.com/gke-tpu-topology: "2x2"
+      tolerations:
+        - key: "google.com/tpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+      containers:
+        - name: vllm-torchtpu
+          image: vllm/vllm-torchtpu:v0.29.0
+          imagePullPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              if [ ! -f "${MODEL_DIR}/config.json" ]; then
+                echo "ERROR: ${MODEL_DIR}/config.json not found in the bucket." >&2
+                echo "Run model-download-job.yaml first." >&2
+                exit 1
+              fi
+              mkdir -p "${HF_HOME}" "${TMPDIR}" "${VLLM_TORCH_COMPILE_CACHE_DIR}" "${VLLM_XLA_CACHE_PATH}"
+              echo "Loading model from ${MODEL_DIR} (Cloud Storage FUSE + Rapid Cache)"
+              exec vllm serve "${MODEL_DIR}" \
+                --served-model-name=Qwen/Qwen3-32B \
+                --tokenizer="${MODEL_DIR}" \
+                --host=0.0.0.0 \
+                --port=8000 \
+                --tensor-parallel-size=4 \
+                --attention-backend=CUSTOM \
+                --kv-cache-dtype=fp8 \
+                --gpu-memory-utilization=0.90 \
+                --block-size=256 \
+                --max-model-len=16384 \
+                --max-num-seqs=64 \
+                --max-num-batched-tokens=8192 \
+                --async-scheduling \
+                --enable-prefix-caching \
+                --enable-auto-tool-choice \
+                --tool-call-parser=hermes \
+                --reasoning-parser=qwen3 \
+                --disable-access-log-for-endpoints=/health,/metrics,/v1/models \
+                --shutdown-timeout=45
+          env:
+            # Model weights in the bucket (written by model-download-job.yaml).
+            - name: MODEL_DIR
+              value: "/data/models/Qwen/Qwen3-32B"
+            # XLA compile cache in the bucket, keyed by model + topology + TP.
+            - name: VLLM_XLA_CACHE_PATH
+              value: "/data/cache/qwen3-32b-v6e-2x2-tp4/xla_cache"
+            # torch.compile cache and other per-pod scratch on local storage.
+            - name: VLLM_TORCH_COMPILE_CACHE_DIR
+              value: "/scratch/torch_compile_cache"
+            - name: HF_HOME
+              value: "/scratch/hf_home"
+            - name: TMPDIR
+              value: "/scratch/tmp"
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: VLLM_PLUGINS
+              value: "torchtpu"
+            - name: VLLM_TARGET_DEVICE
+              value: "tpu"
+            - name: PJRT_DEVICE
+              value: "TPU"
+            - name: TPU_PROCESS_ADDRESSES
+              value: ""
+            - name: TPU_EVICT_WEIGHTS_PAGE_CACHE
+              value: "1"
+            - name: TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS
+              value: "false"
+            - name: TORCHINDUCTOR_AUTOGRAD_CACHE
+              value: "0"
+            - name: VLLM_ENGINE_READY_TIMEOUT_S
+              value: "3600"
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          resources:
+            limits:
+              cpu: "64"
+              memory: 256Gi
+              google.com/tpu: "4"
+            requests:
+              cpu: "64"
+              memory: 256Gi
+              google.com/tpu: "4"
+          startupProbe:
+            httpGet:
+              path: /v1/models
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 120
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /v1/models
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: gcs
+              mountPath: /data
+            - name: scratch
+              mountPath: /scratch
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: gcs
+          persistentVolumeClaim:
+            claimName: gcs-qwen3-pvc
+        - name: scratch
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen3-32b-service
+  namespace: vllm-qwen3-32b
+spec:
+  selector:
+    app: vllm-qwen3-32b
+  type: ClusterIP
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8000
+      targetPort: 8000

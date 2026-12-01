@@ -1,0 +1,66 @@
+# One-time Job that downloads Qwen/Qwen3-32B from Hugging Face into the Cloud
+# Storage bucket, through the Cloud Storage FUSE mount. It runs on a CPU node
+# (TPU nodes are tainted), so no TPU capacity is used during the download.
+#
+# If the bucket's Rapid Cache was created with --enable-ingest-on-write and is
+# RUNNING before this Job starts, the weights are ingested into the cache as
+# they are written, so even the first vLLM start reads them from the cache.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-32b-download
+  namespace: vllm-qwen3-32b
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      annotations:
+        gke-gcsfuse/volumes: "true"
+        gke-gcsfuse/cpu-limit: "0"
+        gke-gcsfuse/memory-limit: "0"
+        gke-gcsfuse/ephemeral-storage-limit: "0"
+    spec:
+      serviceAccountName: vllm-sa
+      restartPolicy: Never
+      containers:
+        - name: hf-download
+          image: python:3.12-slim
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              pip install --no-cache-dir --quiet "huggingface_hub[hf_xet]"
+              mkdir -p "${MODEL_DIR}"
+              hf download Qwen/Qwen3-32B \
+                --local-dir "${MODEL_DIR}" \
+                --max-workers 8
+              # hf keeps download metadata in .cache inside --local-dir; it isn't needed for serving.
+              rm -rf "${MODEL_DIR}/.cache"
+              echo "Download complete:"
+              ls -lh "${MODEL_DIR}"
+          env:
+            - name: MODEL_DIR
+              value: "/data/models/Qwen/Qwen3-32B"
+            - name: HF_HOME
+              value: "/tmp/hf_home"
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-secret
+                  key: hf_api_token
+                  optional: true
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              cpu: "6"
+              memory: 24Gi
+          volumeMounts:
+            - name: gcs
+              mountPath: /data
+      volumes:
+        - name: gcs
+          persistentVolumeClaim:
+            claimName: gcs-qwen3-pvc

@@ -1,0 +1,55 @@
+# Static PersistentVolume / PersistentVolumeClaim that mounts a Cloud Storage
+# bucket through the Cloud Storage FUSE CSI driver.
+#
+# The bucket has a Rapid Cache in the same zone as the TPU nodes (README,
+# Step 5). Rapid Cache is transparent to clients: reads that Cloud Storage FUSE
+# sends to the bucket from that zone are served from the zonal SSD cache.
+#
+# Replace <BUCKET_NAME> before applying, for example:
+#   sed "s|<BUCKET_NAME>|${BUCKET_NAME}|g" gcs_pv.yaml | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: gcs-qwen3-pv
+spec:
+  accessModes:
+    - ReadWriteMany
+  capacity:
+    storage: 200Gi            # Informational only; Cloud Storage isn't size-limited.
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: gcsfuse-sc  # Dummy class name for static binding; no StorageClass object is needed.
+  claimRef:
+    namespace: vllm-qwen3-32b
+    name: gcs-qwen3-pvc
+  mountOptions:
+    # Same options as the published GCS-based vLLM TPU recipe (GPT-OSS README-gcs.md).
+    - implicit-dirs
+    - metadata-cache:negative-ttl-secs:0
+    - metadata-cache:ttl-secs:-1
+    - metadata-cache:stat-cache-max-size-mb:-1
+    - metadata-cache:type-cache-max-size-mb:-1
+    - file-system:kernel-list-cache-ttl-secs:-1
+    - read:enable-buffered-read:true
+    - read_ahead_kb=131072
+    # No Cloud Storage FUSE file cache: repeated reads come from Rapid Cache,
+    # not from a per-node local copy.
+  csi:
+    driver: gcsfuse.csi.storage.gke.io
+    volumeHandle: <BUCKET_NAME>
+    volumeAttributes:
+      skipCSIBucketAccessCheck: "true"
+      gcsfuseMetadataPrefetchOnMount: "true"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gcs-qwen3-pvc
+  namespace: vllm-qwen3-32b
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: gcsfuse-sc
+  volumeName: gcs-qwen3-pv
+  resources:
+    requests:
+      storage: 200Gi
