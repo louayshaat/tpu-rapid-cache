@@ -245,16 +245,6 @@ gcloud compute reservations describe ${RESERVATION_NAME} \
     --format=yaml
 ```
 
-> [!NOTE]
-> **Calendar mode reservations.** In the console, a Calendar mode reservation has two names. The request name is what you chose, for example `louays-rapidcache-reservation`. Once the request is fulfilled, Google auto-creates a reservation with a generated name, shown as **Reservation name** (for example `reservation-20261201-023814`). GKE and the `reservations describe` command use the **auto-created** name; the request name returns `404 not found`, or `Reservation ... is incorrect for the requested resources` when used for a node pool. You can also look up the auto-created name with:
->
-> ```shell
-> gcloud compute future-reservations describe louays-rapidcache-reservation \
->     --project=${PROJECT_ID} --zone=${ZONE} \
->     --format="yaml(status.autoCreatedReservations)"
-> ```
->
-> The auto-created reservation, and the TPU node using it, are deleted at the reservation's end time.
 
 2. Create a TPU v6e (Trillium) node pool with the `ct6e-standard-4t` machine type and `2x2` topology (1 host, 4 chips) from the reservation:
 
